@@ -61,7 +61,7 @@ Camera feed (file / webcam)
 ┌──────────────────┐  ┌────────────────────┐
 │  Dear PyGui UI   │  │  URLLC Uplink      │
 │  Live skeleton   │  │  Simulated 5G MEC  │
-│  overlay, HUD,   │  │  1–5ms latency     │
+│  overlay, HUD,   │  │  2ms latency     │
 │  runtime toggles │  │  0.1% packet loss  │
 └──────────────────┘  └────────────────────┘
 
@@ -122,7 +122,7 @@ The autoencoder assigns higher reconstruction error to trajectories that differ 
 
 Every confirmed threat event is serialized and routed through a simulated MEC → core-network link:
 
-- Configurable one-way latency: 1–5ms (uniform distribution, matching URLLC budget).
+- Configurable one-way latency: 2ms (uniform distribution, matching URLLC budget).
 - Configurable packet loss: 0.1% per packet.
 - Background receiver thread on a mock "core network" endpoint.
 - Delivered packets logged to `results/urllc_received.jsonl` with measured delivery latency.
@@ -424,7 +424,7 @@ python quantized_pipeline.py --simulate-urllc ...
 
 The simulated uplink models the MEC → core-network path:
 
-- **Latency:** Configurable uniform distribution, 1–5ms (matching the URLLC budget of <5ms one-way).
+- **Latency:** Configurable uniform distribution, 2ms (matching the URLLC budget of <5ms one-way).
 - **Packet loss:** 0.1% per packet (configurable in `config.yaml`).
 - **Transport:** Background sender and receiver threads; non-blocking relative to the inference pipeline.
 - **Logging:** All received packets written to `results/urllc_received.jsonl` with measured delivery latency for post-hoc analysis.
