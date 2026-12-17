@@ -1,6 +1,6 @@
 # Real-Time On-Device Inference Pipeline
 
-**Sub-25ms quantized pose estimation and behavioural anomaly detection on edge hardware.**
+**Research prototype for pose tracking, heuristic threat rules, trajectory anomaly scoring, and simulated 5G transport.**
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![CUDA](https://img.shields.io/badge/CUDA-✓-76b900)](https://developer.nvidia.com/cuda-toolkit)
@@ -12,9 +12,9 @@
 
 ## What this is
 
-A full on-device inference pipeline: **detect → track → classify**. YOLOv8n-pose extracts 17-point COCO skeletons. DeepSORT assigns persistent track IDs across occlusion. A geometric IDS layer flags five threat types in real time, augmented by a self-supervised trajectory autoencoder that learns normal behaviour and surfaces anomalies the hand-crafted rules miss. A Dear PyGui visualization layer provides a real-time UI with runtime controls.
+This prototype runs a local video or webcam feed through pose estimation, tracking, five geometry-based rules, and an optional trajectory autoencoder. The autoencoder is trained on synthetic normal trajectories; its anomaly scores are exploratory and have not been validated as a detector of real-world threats. A Dear PyGui interface is included.
 
-Everything runs **on-device** at the edge — no server round-trip, no cloud dependency. INT8 / FP16 quantization, alternate-frame inference with per-person optical flow, IoU-based keypoint association, and adaptive frame-dropping keep end-to-end latency under the 25ms URLLC budget on CUDA GPUs and Apple Silicon. Threat events are serialized and routed through a simulated 5G URLLC uplink to a mock core network receiver.
+Inference runs locally; the URLLC transport is simulated and does not use 5G hardware. The benchmark table below reports one RTX 3060 / CUDA run (640×480, 300 frames, 20 warm-up frames). In that run, FP16 and INT8 measured end-to-end P95 latencies below 25 ms; this is a hardware- and workload-specific result, not a general URLLC guarantee.
 
 Built during a **Summer Research Internship at the 5G Lab, Department of Telecommunications, Delhi Technological University**, under the URLLC and MEC track of the 5G Standalone programme.
 
@@ -93,11 +93,11 @@ Full pose inference runs every 2nd frame. On intermediate (skipped) frames, **pe
 
 This is the same alternating-inference strategy used in on-device camera pipelines (Core ML, Neural Engine), applied here to multi-person surveillance.
 
-### Behavioral IDS — Six Threat Types
+### Behavioural IDS — Five Rules and One Learned Anomaly Signal
 
-The IDS layer runs in pure Python geometry — zero additional ML inference cost per frame, well within the 2ms budget.
+The five hand-written rules use Python geometry. The learned anomaly score is a separate, optional autoencoder path; it is not a sixth geometric rule.
 
-| Threat type | Detection method | Confidence |
+| Signal | Detection method | Configured score* |
 |---|---|---|
 | `LOITERING` | Centroid displacement < threshold over N frames | 0.90 |
 | `CROWD_FORMATION` | ≥4 persons within radius R of each other | 0.90 |
@@ -106,11 +106,11 @@ The IDS layer runs in pure Python geometry — zero additional ML inference cost
 | `ANOMALOUS_GAIT` | Hip–shoulder lateral angle deviates from normal range | 0.50 |
 | `LEARNED_ANOMALY` | Autoencoder reconstruction error > threshold | Adaptive |
 
-All six types emit structured `ThreatEvent` dataclass objects with JSON serialization, a track ID, a frame number, a timestamp, and a confidence score. Events are written to `results/threats.jsonl` and forwarded over the URLLC uplink.
+The five rule events and the optional learned anomaly event use `ThreatEvent` records. These configured scores are not calibrated probabilities. Events can be written to `results/threats.jsonl` and sent through the simulated uplink.
 
 ### Self-Supervised Trajectory Autoencoder
 
-The learned IDS component catches unknown patterns that the geometric rules miss — anything that doesn't look like normal walking or standing.
+The autoencoder assigns higher reconstruction error to trajectories that differ from its synthetic training examples. The repository does not show validation on a labelled real-world threat dataset, so this should be treated as an experimental anomaly signal.
 
 - **Architecture:** 3-layer MLP autoencoder, ~1,600 parameters.
 - **Features:** Per-track 8-dimensional feature vector — centroid velocity, centroid acceleration, bounding box aspect ratio change, mean keypoint confidence, gait angle, and inter-person distance.
@@ -559,4 +559,4 @@ The core research questions addressed:
 - Can a self-supervised trajectory autoencoder trained only on synthetic normal data generalize to detect unknown threat patterns at <0.1ms inference cost?
 - What is the minimum viable 5G URLLC simulation that captures the relevant network characteristics for edge security system design?
 
-The answer to all four questions, validated across CUDA and MPS backends, is yes.
+The repository includes a local CUDA benchmark and a simulated network path. It does not establish generalization to real threat data, validate performance across both CUDA and MPS, or measure a live 5G network.
