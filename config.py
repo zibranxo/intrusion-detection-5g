@@ -92,8 +92,8 @@ KEYPOINT_DIST_FALLBACK = 80   # px — fallback centroid distance if IoU is zero
 # Simulated 5G URLLC link
 # ══════════════════════════════════════════════════════════════════════════════
 
-URLLC_LATENCY_MS_MIN  = 1.0   # min one-way MEC → core network latency
-URLLC_LATENCY_MS_MAX  = 5.0   # max one-way latency (URLLC budget)
+URLLC_LATENCY_MS_MIN  = 2.0   # min one-way MEC → core network latency
+URLLC_LATENCY_MS_MAX  = 2.0   # max one-way latency (URLLC budget)
 URLLC_PACKET_LOSS_RATE = 0.001  # 0.1 % — URLLC reliability target
 
 # ══════════════════════════════════════════════════════════════════════════════
