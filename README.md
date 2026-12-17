@@ -177,7 +177,7 @@ The MPS backend follows the same acceleration path used by Core ML and the Neura
 
 ### Centralized Configuration System
 
-All tunable parameters are defined once in `config.yaml` and loaded at startup. No scattered module-level constants:
+The YAML below summarizes selected settings; source defaults are defined in `config.py`:
 
 ```yaml
 pipeline:
@@ -188,19 +188,19 @@ pipeline:
 ids:
   loiter_distance_px: 50
   loiter_frames: 90
-  crowd_radius_px: 150
+  crowd_radius_px: 200
   crowd_min_persons: 4
-  confidence_threshold: 0.40
-  gait_angle_min_deg: 15
-  gait_angle_max_deg: 165
+  confidence_threshold: 0.25
+  gait_angle_min_deg: 10
+  gait_angle_max_deg: 35
 
 autoencoder:
   reconstruction_error_threshold: 0.05
   feature_window: 10
 
 urllc:
-  latency_min_ms: 1.0
-  latency_max_ms: 5.0
+  latency_min_ms: 2.0
+  latency_max_ms: 2.0
   packet_loss_rate: 0.001
 ```
 
@@ -221,7 +221,7 @@ urllc:
 ├── benchmark.py              # Latency / throughput benchmark runner
 ├── export_quantize.py        # One-time model export and INT8/FP16 preparation
 ├── train_autoencoder.py      # Self-supervised trajectory autoencoder training
-├── config.yaml               # Centralized configuration (all hyperparameters)
+├── config.py               # Centralized configuration (all hyperparameters)
 │
 ├── utils/
 │   ├── __init__.py
@@ -425,7 +425,7 @@ python quantized_pipeline.py --simulate-urllc ...
 The simulated uplink models the MEC → core-network path:
 
 - **Latency:** Configurable uniform distribution, 2ms (matching the URLLC budget of <5ms one-way).
-- **Packet loss:** 0.1% per packet (configurable in `config.yaml`).
+- **Packet loss:** 0.1% per packet (configurable in `config.py`).
 - **Transport:** Background sender and receiver threads; non-blocking relative to the inference pipeline.
 - **Logging:** All received packets written to `results/urllc_received.jsonl` with measured delivery latency for post-hoc analysis.
 
@@ -511,7 +511,7 @@ Most edge ML projects stop at "I ran YOLO on a Jetson." This one goes further ac
 | Network | Local demo | Simulated 5G URLLC MEC uplink with latency distribution and packet loss |
 | UI | OpenCV `imshow` | Dear PyGui immediate-mode GPU UI with runtime controls and latency HUD |
 | Output | Print to stdout | Structured JSONL logging, trajectory export, URLLC delivery log |
-| Configuration | Scattered constants | Centralized `config.yaml` loaded at startup |
+| Configuration | Scattered constants | Centralized `config.py` loaded at startup |
 | Testing | No tests | 29-test pytest suite covering IDS, optical flow, autoencoder, URLLC, and end-to-end |
 | Code structure | Single script | 23-file project with package structure, typed interfaces, and docstrings |
 
