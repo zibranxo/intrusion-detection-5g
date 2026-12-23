@@ -75,37 +75,39 @@ VideoCapture → resize(640×480) → alt_engine.process(frame)
 
 ## Key limitations
 
-### Critical (prevents running)
+> **Status note:** This section originated as an initial-snapshot review. Items marked `[Resolved]` have since been fixed in the current codebase; see [README.md](README.md) and [plan.md](plan.md) for current details.
 
-1. **Import structure is broken** — `quantized_pipeline.py` imports `from utils.draw import ...` and `from utils.logger import ...` but both files live at the root directory. No `utils/` package exists. The pipeline cannot run as committed.
-2. **Never executed** — single commit, no `results/` or `models/` directories, no test artifacts, no benchmark results. The README latency table contains placeholder values ("~3.1ms", "~7.9ms"). This is a snapshot of code, not a validated system.
+### Critical (originally prevented running)
+
+1. **`[Resolved]` Import structure** — earlier snapshots lacked a `utils/` package. The `utils/` package is now present and imports resolve cleanly.
+2. **`[Pending artifacts]` Benchmark/eval archival** — `tests/` (37 passing tests), `eval_map.py`, and `benchmark.py` (with 20-frame warm-up exclusion) are now in place. Note that raw outputs and quantized weights from the separate RTX 3060 run referenced in `README.md` are pending upload to this local repository copy.
 
 ### Architectural
 
-3. **Optical flow uses a single translation vector for all bboxes** — all tracked corners are pooled into one `calcOpticalFlowPyrLK` call, then a single median (dx, dy) is applied to every bounding box. When two people move in opposite directions, the median cancels out and both bboxes freeze. When a person exits the frame, their corners vanish and the remaining flow vector becomes unreliable.
-4. **No flow-to-full-inference fallback** — when `_propagate_bboxes` returns `None` (insufficient good corners), the pipeline silently reuses the last known bboxes with no position update. This causes the IDS loitering counter to increment falsely.
-5. **ONNX INT8 path is CPU-bound** — ONNX Runtime's CUDAExecutionProvider has limited INT8 op support. For real GPU INT8 inference, TensorRT is the standard path. As written, the INT8 variant likely runs on CPU even when `--backend cuda` is specified.
-6. **No actual 5G/network component** — despite being framed as a "5G MEC IDS," there is no network simulation, no URLLC packet modeling, no bandwidth/latency modeling, no gNB/UPF topology. The system reads from a local video file.
-7. **No multi-camera support** — a real MEC edge node serves multiple cameras. This is a single-stream pipeline.
+3. **`[Resolved]` Optical flow uses a single translation vector for all bboxes** — replaced with per-person Lucas-Kanade corner extraction and flow propagation in `AltFrameInference`.
+4. **`[Partially resolved]` Flow failure handling** — corner loss is now isolated per bbox; DeepSORT `max_age` expires stale tracks.
+5. **`[Design note]` ONNX INT8 backend** — the repository uses ONNX Runtime static INT8 quantization (`CUDAExecutionProvider`, fallback `CPUExecutionProvider`) for portability; `benchmark.py` logs `actual_providers` to report which execution provider actually ran. TensorRT remains an optional future production backend for NVIDIA GPUs.
+6. **`[Resolved — simulated]` No actual 5G/network component** — software-simulated URLLC uplink is implemented in `urllc.py` and `urllc_priority.py` (no real 5G hardware).
+7. **No multi-camera support** — a real MEC edge node serves multiple cameras. This is a single-stream pipeline (a prototype `utils/camera_multiplexer.py` exists for future integration).
 
 ### Performance
 
-8. **O(n²) centroid matching per frame** — the track-to-keypoint association loop compares every track centroid against every detection centroid. With 10–20 people, costs ~1–2ms. Could be O(n log n) with spatial indexing.
-9. **Optical flow cost may offset savings** — Shi-Tomasi corner detection + pyramid LK for all corners takes ~1–3ms per frame. For a model that runs at ~7.9ms (INT8), the "saving" is ~3–4ms, not 50%. The net gain is smaller than implied.
-10. **No GPU-accelerated preprocessing** — frame resize, color conversion, and normalization are CPU numpy operations. On a GPU pipeline, these should be CUDA kernels or at minimum use `torchvision.transforms` on the GPU tensor.
-11. **No decode acceleration** — OpenCV's `VideoCapture` uses CPU software decode. For a real 5G camera feed (likely HEVC), hardware decode (NVDEC, VideoToolbox) would save 2–5ms per frame.
+8. **`[Resolved]` O(n²) centroid matching per frame** — replaced with IoU-based keypoint association (`_associate_keypoints_iou`) with centroid fallback.
+9. **Optical flow cost may offset savings** — Shi-Tomasi corner detection + pyramid LK costs ~1–3ms per frame, partially offsetting alternate-frame savings.
+10. **No GPU-accelerated preprocessing** — frame resize, color conversion, and normalization are CPU numpy operations.
+11. **No decode acceleration** — OpenCV's `VideoCapture` uses CPU software decode.
 
 ### Code quality
 
-12. **Duplicated constants** — `SKELETON_EDGES` is defined in both `draw.py` and `quantized_pipeline.py`. `INPUT_SIZE`, `TARGET_LATENCY_MS` are repeated across files.
-13. **Inconsistent type hints** — some public methods have full annotations, others have none. Internal methods in `AltFrameInference` are untyped.
-14. **Stale/empty comment block** — `# ── Drawing utilities ──` sits orphaned in `quantized_pipeline.py` between class definitions.
-15. **No tests** — `pytest` is in `requirements.txt`, the README documents `pytest tests/ -v`, but no `tests/` directory exists.
-16. **No configuration management** — all hyperparameters (confidence thresholds, loiter distance, crowd radius, frame intervals) are module-level constants duplicated or near-duplicated across files.
+12. **`[Resolved]` Duplicated constants** — centralized in `config.py`.
+13. **Inconsistent type hints** — some public methods have full annotations, others have none.
+14. **Stale comment blocks** — minor cleanup remaining across older files.
+15. **`[Resolved]` No tests** — `tests/` now has `test_ids_layer.py` and `test_tier1.py` (37 passing pytest tests).
+16. **`[Resolved]` No configuration management** — centralized in `config.py`.
 
 ### Behavioral IDS
 
-17. **Arbitrary confidence scores** — Loitering=0.90, Crowd=0.90, Perimeter=0.90, LowConfidence=0.70, AnomalousGait=0.50. These are not calibrated against any labeled data. They don't reflect measurement uncertainty or per-rule precision.
-18. **Per-person crowd alerts** — when 4+ people stand together, every single person in the group gets a separate CROWD_FORMATION alert. This generates N redundant alerts for one event.
-19. **No adaptive thresholds** — loitering detection uses a hardcoded 50px radius. At different camera angles or resolutions, this means completely different real-world distances.
+17. **Heuristic confidence scores** — rule confidence values (0.90 / 0.70 / 0.50) are configured scores, not calibrated probabilities.
+18. **Per-person crowd alerts** — `ThreatConfirmationBuffer` now adds temporal confirmation and cooldown deduplication, though crowd events are still emitted per track.
+19. **`[Resolved — optional]` No adaptive thresholds** — `utils/scene_calibration.py` (`SceneCalibrator`) adds optional height-based pixel-to-meter scaling with fallback to `config.py` pixel thresholds.
 20. **Gait angle rule is fragile** — the hip-shoulder lateral angle is computed in image space, not world space. Camera perspective distorts it. A person walking directly toward the camera will have a near-zero angle and trigger ANOMALOUS_GAIT.

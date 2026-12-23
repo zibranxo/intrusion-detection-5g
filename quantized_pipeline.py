@@ -25,9 +25,12 @@ Usage:
 """
 
 import argparse
+import sys
 import time
 from pathlib import Path
 from typing import Literal, Optional
+import threading
+from queue import Queue, Empty
 
 import cv2
 import numpy as np
@@ -35,6 +38,7 @@ import torch
 from deep_sort_realtime.deepsort_tracker import DeepSort
 
 from utils.ids_layer import IDSLayer, ThreatEvent, ThreatType
+from utils.threat_confirmation import ThreatConfirmationBuffer
 from utils.draw import (
     draw_skeleton,
     draw_track_label,
@@ -46,6 +50,27 @@ from utils.draw import (
 from utils.logger import ThreatLogger, MetricsLogger
 from utils.trajectory_exporter import TrajectoryExporter
 from utils.learned_ids import LearnedIDSLayer
+from utils.forensics import ForensicBuffer
+
+# Production deployment imports
+try:
+    from deploy.health_server import start_health_endpoint, update_health_info
+    HEALTH_AVAILABLE = True
+except ImportError:
+    HEALTH_AVAILABLE = False
+
+try:
+    from deploy.crash_handler import install as install_crash_handler
+    CRASH_HANDLER_AVAILABLE = True
+except ImportError:
+    CRASH_HANDLER_AVAILABLE = False
+
+try:
+    from ui import UIController, start_ui_thread
+    UI_AVAILABLE = True
+except ImportError:
+    UI_AVAILABLE = False
+    print("[pipeline] Warning: UI module not available. Run with --ui flag requires installing dearpygui.")
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Configuration  — all constants are imported from config.py
@@ -408,7 +433,9 @@ class AltFrameInference:
                 continue
 
             # ── Per-person median flow → shift this bbox ────────────
-            flow = good_new - good_old
+            good_new_flat = good_new.reshape(-1, 2)
+            good_old_flat = good_old.reshape(-1, 2)
+            flow = good_new_flat - good_old_flat
             dx = float(np.median(flow[:, 0]))
             dy = float(np.median(flow[:, 1]))
 
@@ -527,6 +554,8 @@ def run_pipeline(
     export_trajectories: bool = False,
     simulate_urllc: bool = False,
     learned_ids_enabled: bool = False,
+    enable_ui: bool = False,
+    health_port: int = 8080,
 ) -> None:
     """
     Run the full 5G MEC IDS pipeline.
@@ -536,6 +565,7 @@ def run_pipeline(
       2. DeepSORT tracker update
       3. IDS behavioural analysis
       4. Annotated frame render + optional display
+      5. Optional UI for visualization and controls
 
     Args:
         source:               Video file path or webcam index.
@@ -547,6 +577,7 @@ def run_pipeline(
         drop_frames:          Skip display when over latency budget.
         export_trajectories:  Write per-track trajectories for offline analysis.
         simulate_urllc:       Simulate 5G URLLC uplink with latency/packet loss.
+        enable_ui:            Show Dear PyGui UI for real-time visualization and controls.
     """
     RESULTS_DIR.mkdir(exist_ok=True)
 
@@ -554,7 +585,22 @@ def run_pipeline(
     pose_model = PoseModel(variant=model_variant, backend=backend)
     alt_engine = AltFrameInference(pose_model)
     tracker    = DeepSort(max_age=30)
-    ids_layer  = IDSLayer(frame_shape=(INPUT_SIZE[1], INPUT_SIZE[0]))
+    ids_layer  = IDSLayer(frame_shape=(INPUT_SIZE[1], INPUT_SIZE[0]), enable_scene_calibration=True)
+    # Initialize threat confirmation buffer for temporal confirmation & deduplication
+    threat_buffer = ThreatConfirmationBuffer()
+    # Initialize forensic buffer for threat replay
+    forensic_buffer = ForensicBuffer()
+
+    # ── UI initialization ────────────────────────────────────────────────
+    ui_controller = None
+    frame_queue = Queue(maxsize=2)  # Limit queue size to prevent buffering
+    command_queue = Queue()
+
+    if enable_ui and UI_AVAILABLE:
+        ui_controller = start_ui_thread(frame_queue, command_queue)
+        print("[pipeline] UI initialized.")
+    elif enable_ui and not UI_AVAILABLE:
+        print("[pipeline] UI requested but dearpygui not installed. Install with: pip install dearpygui")
 
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
@@ -591,11 +637,11 @@ def run_pipeline(
     urllc_receiver = None
     urllc_transport = None
     if simulate_urllc:
-        from urllc import URLLCReceiver, URLLCTransport
+        from urllc_priority import URLLCReceiver, PriorityURLLCTransport
         urllc_path = str(RESULTS_DIR / "urllc_received.jsonl")
         urllc_receiver = URLLCReceiver(urllc_path)
-        urllc_transport = URLLCTransport(urllc_receiver)
-        print(f"[pipeline] URLLC simulation active → {urllc_path}")
+        urllc_transport = PriorityURLLCTransport(urllc_receiver)
+        print(f"[pipeline] Priority URLLC simulation active → {urllc_path}")
 
     # ── Learned IDS (autoencoder anomaly detection) ──────────────────────
     learned_ids = None
@@ -614,7 +660,143 @@ def run_pipeline(
     frames_dropped    = 0
 
     print(f"[pipeline] Starting  source={source}  variant={model_variant}  backend={backend}")
+    if enable_ui:
+        print(f"[pipeline] UI controls available in separate window.")
     print(f"[pipeline] Press 'q' to quit, 's' to toggle latency HUD.\n")
+
+    # ── State dict for UI-modifiable components and settings ─────────────────────
+    state = {
+        # Settings (can be changed via UI)
+        "model_variant": model_variant,
+        "backend": backend,
+        "show_latency": show_latency,
+        "log_threats": log_threats,
+        "export_trajectories": export_trajectories,
+        "simulate_urllc": simulate_urllc,
+        "learned_ids_enabled": learned_ids_enabled,
+        # Components (will be reinitialized when settings change)
+        "pose_model": pose_model,
+        "alt_engine": alt_engine,
+        "tracker": tracker,
+        "ids_layer": ids_layer,
+        "threat_buffer": threat_buffer,
+        "forensic_buffer": forensic_buffer,
+        "threat_logger": threat_logger,
+        "metrics_logger": metrics_logger,
+        "traj_exporter": traj_exporter,
+        "urllc_receiver": urllc_receiver,
+        "urllc_transport": urllc_transport,
+        "learned_ids": learned_ids,
+    }
+
+    def apply_ui_command(command: str, state: dict):
+        """Apply a command from the UI thread to update state."""
+        parts = command.split(":")
+        cmd = parts[0]
+        arg = parts[1] if len(parts) > 1 else None
+
+        if cmd == "SET_MODEL":
+            # Update model variant and reload pose model and alt_engine
+            state["model_variant"] = arg
+            # Reload pose model
+            state["pose_model"] = PoseModel(variant=arg, backend=state["backend"])
+            # Recreate alt_engine with new model
+            state["alt_engine"] = AltFrameInference(state["pose_model"])
+            print(f"[ui] Model variant changed to {arg}")
+
+        elif cmd == "SET_BACKEND":
+            # Update backend and reload pose model and alt_engine
+            state["backend"] = arg
+            state["pose_model"] = PoseModel(variant=state["model_variant"], backend=arg)
+            state["alt_engine"] = AltFrameInference(state["pose_model"])
+            print(f"[ui] Backend changed to {arg}")
+
+        elif cmd == "TOGGLE_LATENCY_HUD":
+            state["show_latency"] = arg.lower() == "true"
+            print(f"[ui] Latency HUD {'enabled' if state['show_latency'] else 'disabled'}")
+
+        elif cmd == "TOGGLE_LOG_THREATS":
+            state["log_threats"] = arg.lower() == "true"
+            # Reinitialize threat logger if needed
+            if state["log_threats"]:
+                state["threat_logger"] = ThreatLogger(
+                    str(RESULTS_DIR / "threats.jsonl"), overwrite=True
+                )
+            else:
+                if state["threat_logger"]:
+                    state["threat_logger"].close()
+                state["threat_logger"] = None
+            print(f"[ui] Threat logging {'enabled' if state['log_threats'] else 'disabled'}")
+
+        elif cmd == "TOGGLE_EXPORT_TRAJ":
+            state["export_trajectories"] = arg.lower() == "true"
+            # Reinitialize trajectory exporter if needed
+            if state["export_trajectories"]:
+                from config import TRAJECTORY_EXPORT_DIR
+                TRAJECTORY_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+                traj_path = TRAJECTORY_EXPORT_DIR / f"session_{state['model_variant']}.jsonl"
+                state["traj_exporter"] = TrajectoryExporter(str(traj_path))
+                print(f"[ui] Trajectory export enabled → {traj_path}")
+            else:
+                if state["traj_exporter"]:
+                    state["traj_exporter"].close()
+                state["traj_exporter"] = None
+                print(f"[ui] Trajectory export disabled")
+
+        elif cmd == "TOGGLE_SIMULATE_URLLC":
+            state["simulate_urllc"] = arg.lower() == "true"
+            # Reinitialize URLLC transport if needed
+            if state["simulate_urllc"]:
+                from urllc import URLLCReceiver, URLLCTransport
+                urllc_path = str(RESULTS_DIR / "urllc_received.jsonl")
+                state["urllc_receiver"] = URLLCReceiver(urllc_path)
+                state["urllc_transport"] = URLLCTransport(state["urllc_receiver"])
+                print(f"[ui] URLLC simulation enabled → {urllc_path}")
+            else:
+                if state["urllc_receiver"]:
+                    state["urllc_receiver"].close()
+                state["urllc_receiver"] = None
+                state["urllc_transport"] = None
+                print(f"[ui] URLLC simulation disabled")
+
+        elif cmd == "TOGGLE_LEARNED_IDS":
+            state["learned_ids_enabled"] = arg.lower() == "true"
+            # Reinitialize learned IDs layer if needed
+            if state["learned_ids_enabled"]:
+                from config import AE_ONNX_PATH
+                state["learned_ids"] = LearnedIDSLayer(onnx_path=AE_ONNX_PATH)
+                print(f"[ui] Learned IDs enabled → {AE_ONNX_PATH}")
+            else:
+                state["learned_ids"] = None
+                print(f"[ui] Learned IDs disabled")
+
+        elif cmd == "RESET_TRACKING":
+            # Reset tracker and alt_engine (keep current model)
+            state["tracker"] = DeepSort(max_age=30)
+            # AltEngine needs to be recreated to clear its internal state (corners, etc.)
+            state["alt_engine"] = AltFrameInference(state["pose_model"])
+            print(f"[ui] Tracking reset")
+
+        else:
+            print(f"[ui] Unknown command: {command}")
+
+    frame_number   = 0
+    fps_tracker    = FPSTracker(window=30)
+    all_threats:   list[ThreatEvent] = []
+
+    # Frame-dropping state
+    frame_budget_s   = FRAME_BUDGET_MS / 1000.0
+    consecutive_drops = 0
+    frames_dropped    = 0
+
+    # Production deployment: health endpoint
+    health_server = None
+    if HEALTH_AVAILABLE:
+        try:
+            health_server = start_health_endpoint(port=health_port)
+            print(f"[pipeline] Health endpoint on http://localhost:{health_port}/health")
+        except Exception as e:
+            print(f"[pipeline] Warning: could not start health endpoint: {e}")
 
     while True:
         frame_start = time.perf_counter()
@@ -647,7 +829,9 @@ def run_pipeline(
             iou_min=KEYPOINT_IOU_MIN, dist_fallback=KEYPOINT_DIST_FALLBACK,
         )
 
-        threats = ids_layer.update(confirmed_tracks, kp_by_id, frame_number)
+        raw_threats = ids_layer.update(confirmed_tracks, kp_by_id, frame_number)
+        # Apply temporal confirmation & deduplication
+        threats = threat_buffer.update(frame_number, raw_threats)
         t3      = time.perf_counter()
 
         # ── Persist threats ───────────────────────────────────────────────
@@ -662,6 +846,10 @@ def run_pipeline(
             if urllc_transport:
                 for threat in threats:
                     urllc_transport.send(threat)
+            # Forensic snippet recording
+            if threats:
+                # Start recording snippet for the first threat (could be enhanced to record all)
+                forensic_buffer.start_snippet_recording(threats[0])
 
         # ── Learned IDS (autoencoder) ─────────────────────────────────
         if learned_ids:
@@ -684,6 +872,11 @@ def run_pipeline(
         if traj_exporter:
             traj_exporter.record(frame_number, confirmed_tracks,
                                  kp_by_id, threats)
+        # Forensic buffer: add current frame and record if capturing snippet
+        forensic_buffer.add_frame(frame.copy(), frame_number)
+        forensic_buffer.record_frame_if_recording(
+            frame.copy(), frame_number, threats
+        )
 
         # ── Stage 4: Annotate frame ───────────────────────────────────────
         t4 = time.perf_counter()
@@ -713,6 +906,20 @@ def run_pipeline(
         metrics_logger.record(stage_times, fps_tracker.fps)
         fps_tracker.tick()
 
+        # Update health endpoint with current status
+        if HEALTH_AVAILABLE and frame_number % 30 == 0:  # Update every ~1s at 30fps
+            try:
+                update_health_info(
+                    fps=fps_tracker.fps,
+                    threats_total=len(all_threats),
+                    dropped_frames=frames_dropped,
+                    model_variant=model_variant,
+                    backend=backend,
+                    last_threat=all_threats[-1].timestamp if all_threats else None,
+                )
+            except Exception:
+                pass
+
         # ── Frame-dropping: skip display when over latency budget ─────
         elapsed = time.perf_counter() - frame_start
         over_budget = (FRAME_DROP_ENABLED and drop_frames
@@ -728,17 +935,33 @@ def run_pipeline(
                 should_display = False
                 frames_dropped += 1
 
+        # Send frame to UI queue (non-blocking)
+        if ui_controller is not None:
+            try:
+                frame_queue.put_nowait(frame.copy())
+            except:
+                pass  # Queue full, skip this frame
+
         # Always write to output video (even when skipping display).
         if out_writer:
             out_writer.write(frame)
 
+        # Handle UI commands (non-blocking)
+        if ui_controller is not None:
+            try:
+                while True:
+                    command = command_queue.get_nowait()
+                    apply_ui_command(command, state)
+            except Empty:
+                pass  # No commands
+
         if should_display:
-            cv2.imshow(f"5G MEC IDS — {model_variant.upper()} | {backend}", frame)
+            cv2.imshow(f"5G MEC IDS — {state['model_variant'].upper()} | {state['backend']}", frame)
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
             if key == ord("s"):
-                show_latency = not show_latency
+                state["show_latency"] = not state["show_latency"]
             consecutive_drops = 0
 
         frame_number += 1
@@ -810,7 +1033,16 @@ def main() -> None:
                         help="Simulate 5G URLLC uplink with latency and packet loss")
     parser.add_argument("--learned-ids", action="store_true",
                         help="Enable learned anomaly detection via trajectory autoencoder")
+    parser.add_argument("--ui", action="store_true",
+                        help="Enable Dear PyGui UI for real-time visualization and controls")
+    parser.add_argument("--health-port", type=int, default=8080,
+                        help="Port for health endpoint (default: 8080)")
     args = parser.parse_args()
+
+    # Install global crash handler for production deployments
+    if CRASH_HANDLER_AVAILABLE:
+        install_crash_handler()
+        print("[pipeline] Crash handler installed.")
 
     source: str | int = int(args.source) if args.source.isdigit() else args.source
 
@@ -825,6 +1057,8 @@ def main() -> None:
         export_trajectories=args.export_trajectories,
         simulate_urllc=args.simulate_urllc,
         learned_ids_enabled=args.learned_ids,
+        enable_ui=args.ui,
+        health_port=args.health_port,
     )
 
 

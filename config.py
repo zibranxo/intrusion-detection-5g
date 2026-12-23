@@ -108,3 +108,7 @@ TRAJECTORY_EXPORT_DIR  = RESULTS_DIR / "trajectories"
 
 AE_ONNX_PATH       = "models/trajectory_ae.onnx"   # trained autoencoder
 AE_ANOMALY_THRESHOLD = 0.05  # fallback; usually loaded from {AE_ONNX_PATH}.threshold.txt
+
+# Scene calibration constants (real-world thresholds)
+REAL_LOITER_DISTANCE_M = 1.0      # 1 meter stationary drift for loitering
+REAL_CROWD_RADIUS_M    = 2.0      # 2 meter radius for crowd detection

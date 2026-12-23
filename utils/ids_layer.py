@@ -49,6 +49,8 @@ from config import (
     LOW_CONF_KEYPOINTS,
     LOW_CONF_THRESHOLD,
 )
+from .scene_calibration import SceneCalibrator
+from config import REAL_LOITER_DISTANCE_M, REAL_CROWD_RADIUS_M
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -223,6 +225,7 @@ class IDSLayer:
         self,
         frame_shape: tuple[int, int],
         alert_cooldown_frames: int = 30,
+        enable_scene_calibration: bool = True,
     ) -> None:
         """
         Initialise the IDS layer.
@@ -231,11 +234,16 @@ class IDSLayer:
             frame_shape:            (height, width) of the video frame.
             alert_cooldown_frames:  Minimum frames between repeat alerts for
                                     the same track + threat type combination.
+            enable_scene_calibration: Whether to enable automatic scene calibration
+                                    for converting real-world thresholds to pixels.
         """
         self._frame_h, self._frame_w = frame_shape
         self._cooldown = alert_cooldown_frames
         self._states:   dict[int, TrackState] = {}
         self._zones:    list[list[tuple[float, float]]] = []
+
+        # Scene calibration for adaptive thresholds
+        self._calibrator = SceneCalibrator() if enable_scene_calibration else None
 
     def add_restricted_zone(
         self, polygon: list[tuple[float, float]]
@@ -293,7 +301,14 @@ class IDSLayer:
             # ── Rule 1: Loitering ──────────────────────────────────────
             if state.last_centroid is not None:
                 dist = _euclidean((cx, cy), state.last_centroid)
-                if dist < LOITER_DISTANCE_PX:
+                # Use scene-aware adaptive threshold if calibrator is available
+                loiter_threshold_px = LOITER_DISTANCE_PX
+                if self._calibrator and self._calibrator.is_calibrated():
+                    loiter_threshold_px = self._calibrator.get_pixel_threshold(
+                        REAL_LOITER_DISTANCE_M, cy
+                    )
+
+                if dist < loiter_threshold_px:
                     state.stationary_frames += 1
                 else:
                     state.stationary_frames = 0
@@ -363,7 +378,16 @@ class IDSLayer:
             for j in range(len(track_ids)):
                 if i == j:
                     continue
-                if _euclidean(focal_pos, centroids[track_ids[j]]) < CROWD_RADIUS_PX:
+                # Use scene-aware adaptive threshold if calibrator is available
+                crowd_radius_px = CROWD_RADIUS_PX
+                if self._calibrator and self._calibrator.is_calibrated():
+                    # Use average y-position of the two people for perspective correction
+                    avg_y = (focal_pos[1] + centroids[track_ids[j]][1]) / 2.0
+                    crowd_radius_px = self._calibrator.get_pixel_threshold(
+                        REAL_CROWD_RADIUS_M, avg_y
+                    )
+
+                if _euclidean(focal_pos, centroids[track_ids[j]]) < crowd_radius_px:
                     nearby_count += 1
 
             if nearby_count >= CROWD_THRESHOLD - 1:

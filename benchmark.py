@@ -90,25 +90,31 @@ class StageTiming:
 @dataclass
 class VariantResult:
     """Benchmark results for one model variant (FP32 / FP16 / INT8)."""
-    variant:      str
-    backend:      str
-    stages:       list[StageTiming] = field(default_factory=list)
-    fps:          float = 0.0
-    meets_target: bool = False
+    variant:          str
+    backend:          str
+    stages:           list[StageTiming] = field(default_factory=list)
+    fps:              float = 0.0
+    meets_target:     bool = False
+    warmup_frames:    int = 0
+    actual_providers: list[str] = field(default_factory=list)
 
     @property
     def total_p95(self) -> float:
         return sum(s.p95 for s in self.stages)
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "variant":      self.variant,
             "backend":      self.backend,
             "stages":       [s.to_dict() for s in self.stages],
             "total_p95_ms": round(self.total_p95, 2),
             "fps":          round(self.fps, 1),
             "meets_25ms_target": self.meets_target,
+            "warmup_frames": self.warmup_frames,
         }
+        if self.actual_providers:
+            d["actual_providers"] = self.actual_providers
+        return d
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -270,9 +276,10 @@ def run_variant_benchmark(
     onnx_path: str = "",
     torch_weights: str = YOLO_WEIGHTS,
     use_fp16: bool = False,
+    warmup_frames: int = 20,
 ) -> VariantResult:
     """
-    Benchmark a single model variant over N frames.
+    Benchmark a single model variant over N frames (after warmup_frames).
 
     Measures four pipeline stages independently:
       1. Ingest + preprocess
@@ -283,17 +290,22 @@ def run_variant_benchmark(
     Args:
         variant_name:   Display name, e.g. 'FP32', 'FP16', 'INT8'.
         source:         Video path or webcam index.
-        n_frames:       Number of frames to benchmark.
+        n_frames:       Number of measured frames to benchmark.
         backend:        'cuda', 'mps', or 'cpu'.
         use_ort:        If True, use ONNX Runtime (INT8 path).
         onnx_path:      Path to .onnx file (required if use_ort=True).
         torch_weights:  Path to .pt weights (used if use_ort=False).
         use_fp16:       If True, run model in FP16 mode.
+        warmup_frames:  Initial frames discarded before timing starts.
 
     Returns:
         VariantResult with per-stage timing statistics.
     """
-    result  = VariantResult(variant=variant_name, backend=backend)
+    result = VariantResult(
+        variant=variant_name,
+        backend=backend,
+        warmup_frames=warmup_frames,
+    )
     t_preprocess = StageTiming("ingest_preprocess")
     t_inference  = StageTiming("model_inference")
     t_postproc   = StageTiming("postprocess")
@@ -303,21 +315,28 @@ def run_variant_benchmark(
     # Build session / model
     if use_ort:
         session = build_ort_session(onnx_path, backend)
+        result.actual_providers = list(session.get_providers())
         model   = None
+        device  = None
     else:
-        model, _device = build_torch_model(torch_weights, backend, use_fp16)
+        model, device = build_torch_model(torch_weights, backend, use_fp16)
         session = None
 
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open source: {source}")
 
-    frame_count = 0
-    wall_start  = time.perf_counter()
+    total_frames = warmup_frames + n_frames
+    frame_idx    = 0
+    measured     = 0
+    wall_start   = None
 
-    print(f"[bench] Running {variant_name} over {n_frames} frames...")
+    print(
+        f"[bench] Running {variant_name} over {n_frames} frames "
+        f"(+{warmup_frames} warmup discarded)..."
+    )
 
-    while frame_count < n_frames:
+    while frame_idx < total_frames:
         ret, raw_frame = cap.read()
         if not ret:
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -325,26 +344,35 @@ def run_variant_benchmark(
             if not ret:
                 break
 
+        is_warmup = frame_idx < warmup_frames
+        if not is_warmup and wall_start is None:
+            wall_start = time.perf_counter()
+
         # ── Stage 1: ingest + preprocess ──────────────────────────────────
         with timer:
             input_array = preprocess_frame(raw_frame)
 
-        t_preprocess.samples.append(timer.ms)
+        if not is_warmup:
+            t_preprocess.samples.append(timer.ms)
 
         # ── Stage 2: model inference ──────────────────────────────────────
         with timer:
             if use_ort:
                 raw_output = run_ort_inference(session, input_array)
             else:
-                if use_fp16:
-                    device_str = "cuda" if backend == "cuda" else "mps" if backend == "mps" else "cpu"
-                    tensor = torch.from_numpy(input_array).half().to(device_str)
-                    with torch.autocast(device_type="cuda" if backend == "cuda" else "cpu"):
-                        raw_output = model(raw_frame, verbose=False)
+                if use_fp16 and device != "cpu":
+                    tensor = torch.from_numpy(input_array).to(device=device, dtype=torch.float16)
+                    if device == "cuda":
+                        with torch.autocast(device_type="cuda", dtype=torch.float16):
+                            raw_output = model(tensor, verbose=False)
+                    else:
+                        raw_output = model(tensor, verbose=False)
                 else:
-                    raw_output = model(raw_frame, verbose=False)
+                    tensor = torch.from_numpy(input_array).to(device=device)
+                    raw_output = model(tensor, verbose=False)
 
-        t_inference.samples.append(timer.ms)
+        if not is_warmup:
+            t_inference.samples.append(timer.ms)
 
         # ── Stage 3: postprocess (keypoint + bbox extraction) ─────────────
         with timer:
@@ -353,22 +381,25 @@ def run_variant_benchmark(
             else:
                 _extract_yolo_keypoints(raw_output)
 
-        t_postproc.samples.append(timer.ms)
+        if not is_warmup:
+            t_postproc.samples.append(timer.ms)
 
         # ── Stage 4: overhead (display, logging) ──────────────────────────
         with timer:
             _ = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2RGB)  # simulate output prep
 
-        t_overhead.samples.append(timer.ms)
+        if not is_warmup:
+            t_overhead.samples.append(timer.ms)
+            measured += 1
+            if measured % 50 == 0:
+                print(f"  {measured}/{n_frames} measured frames processed...")
 
-        frame_count += 1
-        if frame_count % 50 == 0:
-            print(f"  {frame_count}/{n_frames} frames processed...")
+        frame_idx += 1
 
     cap.release()
 
-    wall_elapsed  = time.perf_counter() - wall_start
-    result.fps    = frame_count / wall_elapsed if wall_elapsed > 0 else 0.0
+    wall_elapsed  = (time.perf_counter() - wall_start) if wall_start is not None else 0.0
+    result.fps    = measured / wall_elapsed if wall_elapsed > 0 else 0.0
     result.stages = [t_preprocess, t_inference, t_postproc, t_overhead]
     result.meets_target = result.total_p95 <= TARGET_LATENCY_MS
 
@@ -477,13 +508,18 @@ def print_results_table(results: list[VariantResult]) -> None:
     print(f"  Backend: {results[0].backend if results else '—'}\n")
 
 
-def save_results(results: list[VariantResult], backend: Backend) -> None:
+def save_results(
+    results: list[VariantResult],
+    backend: Backend,
+    warmup_frames: int = 20,
+) -> None:
     """
     Persist benchmark results to JSON and a plain-text summary.
 
     Args:
-        results: List of completed VariantResult objects.
-        backend: Backend string used for the run.
+        results:       List of completed VariantResult objects.
+        backend:       Backend string used for the run.
+        warmup_frames: Warm-up frames excluded before measurement.
     """
     RESULTS_DIR.mkdir(exist_ok=True)
 
@@ -494,6 +530,7 @@ def save_results(results: list[VariantResult], backend: Backend) -> None:
             "target_latency_ms": TARGET_LATENCY_MS,
             "backend":           backend,
             "input_size":        INPUT_SIZE,
+            "warmup_frames":     warmup_frames,
             "timestamp":         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         },
         "results": [r.to_dict() for r in results],
@@ -529,6 +566,7 @@ def main() -> None:
     )
     parser.add_argument("--source",    default="0",  help="Video path or '0' for webcam")
     parser.add_argument("--frames",    type=int, default=300, help="Frames to benchmark per variant")
+    parser.add_argument("--warmup",    type=int, default=20,  help="Warm-up frames excluded from stats")
     parser.add_argument("--backend",   default="cuda", choices=["cuda", "mps", "cpu"],
                         help="Inference backend (cuda/mps/cpu)")
     parser.add_argument("--skip-int8", action="store_true", help="Skip INT8 ONNX benchmark")
@@ -546,6 +584,7 @@ def main() -> None:
             source=source, n_frames=args.frames,
             backend=backend,
             torch_weights=YOLO_WEIGHTS, use_fp16=False,
+            warmup_frames=args.warmup,
         )
         results.append(r)
     else:
@@ -558,6 +597,7 @@ def main() -> None:
         source=source, n_frames=args.frames,
         backend=backend,
         torch_weights=fp16_weights, use_fp16=True,
+        warmup_frames=args.warmup,
     )
     results.append(r)
 
@@ -569,6 +609,7 @@ def main() -> None:
                 source=source, n_frames=args.frames,
                 backend=backend,
                 use_ort=True, onnx_path=ONNX_INT8_PATH,
+                warmup_frames=args.warmup,
             )
             results.append(r)
         else:
@@ -576,7 +617,7 @@ def main() -> None:
             print("        Run export_quantize.py first.")
 
     print_results_table(results)
-    save_results(results, backend)
+    save_results(results, backend, warmup_frames=args.warmup)
 
 
 if __name__ == "__main__":

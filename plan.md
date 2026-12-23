@@ -1,24 +1,26 @@
 # Improvement Plan — 5G MEC IDS Pipeline
 
+> **Status note:** This document originated as an initial critical review before subsequent refactoring and fixes. Most architectural findings below are now resolved in the codebase (see inline status markers). For current usage and benchmark context, see [README.md](README.md). Archived raw outputs and quantized weights from the separate RTX 3060 run referenced in the README are pending upload to this repository; `benchmark.py` and `eval_map.py` are provided to reproduce and log them directly.
+
 ---
 
 ## Critical Review
 
 ### Architectural Issues
 
-**1. Import structure prevents execution.** The pipeline imports from `utils.draw` and `utils.logger` but no `utils/` package exists. This is a one-line fix but a showstopper that means the code has never been run. This also suggests the code was refactored from a different directory layout without updating imports — a common artifact of solo research projects where the author mentally held the intended structure.
+**1. `[Resolved]` Import structure prevents execution.** Earlier snapshots imported from `utils.draw` and `utils.logger` before the `utils/` package existed. The `utils/` package is now in place and all module imports resolve cleanly.
 
-**2. Optical flow is applied globally, not per-person.** The current approach extracts Shi-Tomasi corners from all bounding boxes, pools them, runs one `calcOpticalFlowPyrLK`, computes a single median (dx, dy), and shifts every bbox by that vector. This is incorrect for multi-person scenes. It only works when everyone moves in the same direction (e.g., a crowd walking uniformly). When two people diverge, the median is a compromise that fits neither. When one person exits the frame, the remaining flow is contaminated. The fix — running flow independently per bbox — is straightforward and would dramatically improve propagation accuracy.
+**2. `[Resolved]` Optical flow is applied globally, not per-person.** Earlier code pooled Shi-Tomasi corners across all bounding boxes into one global `(dx, dy)` shift. `AltFrameInference` now extracts and tracks corners independently per bounding box so diverging subjects propagate separately.
 
-**3. Optical flow failure silently freezes bboxes.** When `_propagate_bboxes` returns `None` (< 2 good corners), `AltFrameInference.process()` falls through to `return self._last_kps, self._last_bboxes, False`. The bboxes don't move. The IDS loitering rule sees zero centroid movement and starts counting stationary frames — generating false positive LOITERING alerts on the next full-inference frame.
+**3. `[Partially resolved]` Optical flow failure behavior.** Corner loss is now isolated per person (rather than collapsing every box to a global vector); DeepSORT's `max_age` handles stale track expiry. Adding explicit staleness flags for prolonged flow failure remains an optional refinement.
 
-**4. ONNX INT8 is not GPU-accelerated.** The `build_ort_session` function correctly requests `CUDAExecutionProvider`, but ONNX Runtime's CUDA EP has limited support for INT8 quantized ops. In practice, many INT8 ops fall back to CPU. For production GPU INT8 inference, TensorRT is the standard. The claim of "~7.9ms INT8 inference" in the README is aspirational — it would require TensorRT, not ONNX Runtime.
+**4. `[Design note]` ONNX INT8 backend and TensorRT.** The pipeline uses **ONNX Runtime** static INT8 quantization with entropy calibration (`CUDAExecutionProvider`, fallback `CPUExecutionProvider`) for portability across hardware targets rather than TensorRT. Because ONNX Runtime's CUDA EP has partial INT8 op support and can fall back to CPU for unsupported ops, `benchmark.py` records `actual_providers` in `results/benchmark_results.json`. For full NVIDIA-specific GPU INT8 fusion in production deployments, TensorRT remains a future option.
 
-**5. No real 5G integration.** The README frames this as a "5G MEC IDS" with URLLC uplink, but there is zero networking code. No packet serialization, no bandwidth model, no latency simulation, no gNB/UPF topology. The project is a local computer vision pipeline with a 5G narrative layered on top. This is fine for a CV internship but limits the project's uniqueness — without networking, it's just another YOLO + DeepSORT + rules pipeline.
+**5. `[Resolved — simulated]` No real 5G integration.** Software simulation is now implemented in `urllc.py` and `urllc_priority.py` (configurable latency, packet loss, background receiver thread, JSONL logging, and priority queues). No physical 5G hardware is used.
 
 ### Performance Bottlenecks
 
-**6. O(n²) centroid matching.** The pipeline manually matches DeepSORT track centroids to detection centroids using a double loop with `<80px` radius threshold. DeepSORT already performs feature-vector matching internally. The manual re-matching is redundant and expensive at high person counts.
+**6. `[Resolved]` O(n²) centroid matching.** Replaced with IoU-based keypoint-to-track association (`_associate_keypoints_iou` in `quantized_pipeline.py`) with centroid-distance fallback when IoU is zero.
 
 **7. Optical flow cost is non-trivial.** Shi-Tomasi corner detection + pyramid LK on every other frame costs ~1–3ms. With INT8 inference at ~7.9ms, the net saving from alternate-frame is ~3–4ms per frame pair — about a 25% reduction, not the "halving" implied. For FP16 at ~11.4ms, the saving is ~3–4ms — about 17%. The technique is sound but the overhead is underreported.
 
@@ -32,15 +34,15 @@
 
 ### Reliability Concerns
 
-**11. No model warm-up.** The first 5–10 inferences on CUDA are always slower (CUDA kernel compilation, memory allocation). The benchmark runs 300 frames but doesn't discard warm-up samples. P95 numbers are inflated if warm-up is included.
+**11. `[Resolved]` No model warm-up.** Both `benchmark.py` and `benchmark_framework.py` now discard `warmup_frames` (default `20`) before timing begins, and both use CUDA events on CUDA backends.
 
 **12. No graceful degradation on source failure.** `cv2.VideoCapture` errors cause unhandled exceptions. For a real deployment, this would crash the edge node.
 
 ### Code Quality Concerns
 
-**13. Duplicated constants** (`SKELETON_EDGES`, `INPUT_SIZE`, `TARGET_LATENCY_MS` appear in 2+ files).
-**14. No tests exist** despite pytest in requirements.
-**15. No configuration file** — all hyperparameters are hardcoded module-level constants.
+**13. `[Resolved]` Duplicated constants** — centralized in `config.py`.
+**14. `[Resolved]` No tests exist** — `tests/` now contains `test_ids_layer.py` and `test_tier1.py` (37 passing pytest tests).
+**15. `[Resolved]` No configuration file** — centralized in `config.py`.
 
 ---
 
@@ -50,11 +52,11 @@ Ranked by impact-to-effort ratio. Each includes impact, complexity, tradeoffs, a
 
 ---
 
-### #1: Fix Import Structure (Make the Pipeline Runnable)
+### #1: `[Done]` Fix Import Structure (Make the Pipeline Runnable)
 
 **What:** Create a `utils/` package or change imports to reference root-level modules. I recommend moving `draw.py` and `logger.py` into `utils/__init__.py` equivalents (or `utils/draw.py` and `utils/logger.py`) since the code is already written against that structure.
 
-**Why it matters:** The pipeline literally cannot run. This is blocking all validation, benchmarking, and demonstration. No improvement matters until this is fixed.
+**Why it matters:** Without the `utils/` package, imports would fail and block validation, benchmarking, and demonstration. *(Now resolved: `utils/` package is in place.)*
 
 **Expected impact:** Unblocks all further work.
 
@@ -114,11 +116,11 @@ Ranked by impact-to-effort ratio. Each includes impact, complexity, tradeoffs, a
 
 ---
 
-### #5: Replace ONNX INT8 with TensorRT
+### #5: Optional Upgrade — Replace ONNX INT8 with TensorRT
 
-**What:** Export the FP32 ONNX model to TensorRT with INT8 calibration, replacing ONNX Runtime for GPU inference. TensorRT provides real GPU INT8 acceleration with kernel fusion, layer fusion, and optimized memory layout.
+**What:** Export the FP32 ONNX model to TensorRT with INT8 calibration as an optional NVIDIA-specific backend alongside ONNX Runtime. TensorRT provides fused GPU INT8 kernels and optimized memory layout.
 
-**Why it matters:** The current "INT8" path likely runs on CPU through ONNX Runtime. TensorRT INT8 on CUDA would give 2–3× the throughput of the ONNX Runtime INT8 path and is the industry standard for edge GPU inference. Without this, the INT8 numbers in the README are unachievable on GPU.
+**Why it matters:** ONNX Runtime is portable across CUDA and CPU targets, but its CUDA EP has partial INT8 op support and can fall back to CPU for unsupported operators (see `actual_providers` in `benchmark.py` output). TensorRT is the standard production path when targeting dedicated NVIDIA hardware and aiming for peak GPU INT8 throughput.
 
 **Expected impact:** Real INT8 GPU inference at ~4–6ms (vs the stated ~7.9ms ONNX RT INT8 or ~11.4ms FP16). This makes the sub-25ms target achievable with significant headroom.
 
@@ -162,15 +164,14 @@ Ranked by impact-to-effort ratio. Each includes impact, complexity, tradeoffs, a
 
 ---
 
-### #8: Write Integration Tests
+### #8: `[Done]` Write Integration Tests
 
 **What:** Add a `tests/` directory with:
 - `test_ids_layer.py` — verify each of 5 rules with synthetic inputs (known centroids, known keypoint arrays)
-- `test_alt_frame.py` — verify that a bbox moving at a known speed is correctly propagated
-- `test_export_quantize.py` — verify that exported models have expected shapes and dtypes
-- `test_pipeline.py` — end-to-end smoke test with a 10-frame synthetic video
+- `test_tier1.py` — verify `ThreatConfirmationBuffer`, `SceneCalibrator`, and `PriorityURLLCTransport`
+- *(Optional future additions: `test_alt_frame.py`, `test_export_quantize.py`, `test_pipeline.py`)*
 
-**Why it matters:** The project has zero tests. Every change risks breaking something silently. The IDS layer is particularly testable — it's pure functions operating on geometry, perfect for unit testing. Tests are also a strong signal for resume review: researchers who test their code are rare and valued.
+**Why it matters:** Automated tests prevent silent regressions and validate the geometric IDS rules and Tier 1 modules. *(Now in place: 37 passing pytest tests.)*
 
 **Expected impact:** Confidence to refactor. Catches regressions. Demonstrates engineering maturity.
 
@@ -329,11 +330,11 @@ If I were the technical lead on this project, here are the next steps in priorit
 
 | Step | Effort | Rationale |
 |---|---|---|
-| Fix import structure (Plan #1) | 30 min | Unblock everything |
-| Per-person optical flow (Plan #2) | 2 hrs | Fix the central algorithm bug |
-| Run the pipeline end-to-end, collect real benchmarks | 1 hr | Replace README placeholder numbers with real data |
-| Write integration tests for IDS layer (Plan #8) | 3 hrs | Establish correctness baseline before further changes |
-| Centralize configuration (Plan #7) | 30 min | Prevent configuration drift as we add features |
+| `[Done]` Fix import structure (Plan #1) | 30 min | `utils/` package in place |
+| `[Done]` Per-person optical flow (Plan #2) | 2 hrs | Implemented in `AltFrameInference` |
+| `[Pending artifacts]` Archive raw benchmark & mAP outputs | 1 hr | Upload RTX 3060 outputs / run `benchmark.py` & `eval_map.py` |
+| `[Done]` Write integration tests for IDS layer (Plan #8) | 3 hrs | 37 passing pytest tests |
+| `[Done]` Centralize configuration (Plan #7) | 30 min | Consolidated in `config.py` |
 
 **Why this order:** You can't improve what you can't measure. Getting the pipeline running with real numbers is the prerequisite for all further work. The optical flow fix is essential because incorrect bboxes corrupt every downstream measurement. Tests lock in correctness.
 

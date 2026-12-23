@@ -214,8 +214,8 @@ def export_fp16(weights_path: str, output_path: str) -> None:
 
     print(f"[fp16] Converting {weights_path} → FP16...")
 
-    # Load raw state dict (avoid Ultralytics model overhead)
-    checkpoint = torch.load(weights_path, map_location="cpu")
+    # Load raw state dict (weights_only=False required for Ultralytics .pt on PyTorch 2.6+)
+    checkpoint = torch.load(weights_path, map_location="cpu", weights_only=False)
 
     # Handle both raw state_dict and Ultralytics checkpoint formats
     if isinstance(checkpoint, dict) and "model" in checkpoint:

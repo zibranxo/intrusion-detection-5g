@@ -21,7 +21,7 @@ Mean latency is misleading for real-time systems. A pipeline that runs at 10ms a
 
 ### CUDA events vs. wall-clock
 
-On CUDA backends, `benchmark.py` uses `torch.cuda.Event` with `enable_timing=True`. CUDA events measure GPU kernel execution time, not CPU wall-clock time. They exclude CPU-GPU synchronization overhead and Python interpreter overhead. This is the same mechanism NVIDIA uses for `nsys` profiling and TensorRT benchmarking.
+On CUDA backends, both `benchmark.py` and `benchmark_framework.py` use `torch.cuda.Event` with `enable_timing=True`. CUDA events measure GPU kernel execution time, not CPU wall-clock time. They exclude CPU-GPU synchronization overhead and Python interpreter overhead. This is the same mechanism NVIDIA uses for `nsys` profiling and TensorRT benchmarking.
 
 On MPS backends, `time.perf_counter` is used instead (MPS does not expose event timers). These numbers include CPU-GPU sync time and are slightly higher than equivalent CUDA event timings.
 
@@ -87,7 +87,7 @@ If `total_p95_ms ≤ 25.0`, the pipeline meets the URLLC budget.
 
 ### Warm-up frames
 
-The first 5-10 inferences on CUDA are slower due to CUDA kernel compilation and memory allocation. The benchmark runs 300+ frames; the first 30 should be considered warm-up and excluded from statistics (controlled by `--warmup` in the framework, implicitly handled by the large frame count in benchmark.py).
+The first 5-10 inferences on CUDA are slower due to CUDA kernel compilation and memory allocation. Both `benchmark.py` and `benchmark_framework.py` exclude the first 20 warm-up frames by default (configurable via `--warmup`).
 
 ### Variability sources
 
@@ -134,8 +134,9 @@ The first 5-10 inferences on CUDA are slower due to CUDA kernel compilation and 
 
 | File | Format | Contents |
 |---|---|---|
-| `results/benchmark_results.json` | JSON | Machine-readable, all metrics |
+| `results/benchmark_results.json` | JSON | Machine-readable latency metrics (includes `warmup_frames` and `actual_providers`) |
 | `results/benchmark_summary.txt` | Plain text | Human-readable table |
+| `results/map_eval.json` | JSON | mAP parity results from `eval_map.py` |
 | `results/metrics.json` | JSON | Per-run metrics from pipeline |
 
 ---

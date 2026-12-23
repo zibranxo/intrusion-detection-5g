@@ -83,9 +83,21 @@ quantize_static(
 )
 ```
 
-### Known limitation
+### Backend note
 
-ONNX Runtime's CUDAExecutionProvider has limited INT8 op support. For production GPU INT8 inference, TensorRT is the standard path (see plan.md Phase 5). The current INT8 path runs on CPU via ONNX Runtime, which is still fast (~8ms) but not GPU-accelerated.
+ONNX Runtime is used for INT8 static quantization because it is portable across CUDA and CPU execution providers. Note that ONNX Runtime's `CUDAExecutionProvider` has partial INT8 op support and may fall back to `CPUExecutionProvider` for unsupported ops; `benchmark.py` records the session's `actual_providers` in `results/benchmark_results.json`. For full NVIDIA-specific GPU INT8 fusion in production deployments, TensorRT is an optional future backend (see `plan.md`).
+
+---
+
+## Validating mAP parity
+
+Use `eval_map.py` with a YOLO-format pose validation dataset (e.g., `coco-pose.yaml`) to measure `mAP@0.50` and `mAP@0.50-0.95` across FP32, FP16, and INT8 ONNX models and check the `≤1.5%` drop threshold:
+
+```bash
+python eval_map.py --data coco-pose.yaml --device cuda
+```
+
+Results are written to `results/map_eval.json`.
 
 ---
 
@@ -95,10 +107,13 @@ ONNX Runtime's CUDAExecutionProvider has limited INT8 op support. For production
 # Step 1: Export and quantize (run once)
 python export_quantize.py --source test.mp4
 
-# Step 2: Benchmark all variants
-python benchmark.py --source test.mp4 --frames 500 --backend cuda
+# Step 2: Benchmark all variants (20 warm-up frames excluded by default)
+python benchmark.py --source test.mp4 --frames 300 --warmup 20 --backend cuda
 
-# Step 3: Run the pipeline with your chosen variant
+# Step 3: Validate mAP parity (optional, requires pose validation dataset)
+python eval_map.py --data coco-pose.yaml --device cuda
+
+# Step 4: Run the pipeline with your chosen variant
 python quantized_pipeline.py --source test.mp4 --model fp16 --show-latency
 ```
 

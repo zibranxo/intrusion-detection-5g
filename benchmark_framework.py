@@ -84,7 +84,7 @@ class BenchmarkConfig:
     resolutions:        list[tuple[int, int]] = field(default_factory=lambda: [(640, 480)])
     batch_sizes:        list[int]             = field(default_factory=lambda: [1])
     n_frames:           int                   = 300
-    warmup_frames:      int                   = 30
+    warmup_frames:      int                   = 20
     target_latency_ms:  float                 = 25.0
 
 
@@ -190,19 +190,24 @@ class BenchmarkReport:
         print(f"  Target: ≤{self.meta.get('target_latency_ms', 25):.0f}ms P95")
         print(f"  Backend: {self.results[0].backend}\n")
 
-    def save(self, output_dir: str | Path) -> None:
-        """Persist results to JSON and plain-text summary."""
-        out = Path(output_dir)
-        out.mkdir(parents=True, exist_ok=True)
-
-        # JSON
-        json_path = out / "benchmark_results.json"
+    def save_json(self, output_path: str | Path) -> None:
+        """Persist results directly to a JSON file path."""
+        json_path = Path(output_path)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "meta": {**self.meta, "timestamp": self.timestamp},
             "results": [r.to_dict() for r in self.results],
         }
         json_path.write_text(json.dumps(payload, indent=2))
         print(f"[benchmark] JSON → {json_path}")
+
+    def save(self, output_dir: str | Path) -> None:
+        """Persist results to JSON and plain-text summary."""
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+
+        # JSON
+        self.save_json(out / "benchmark_results.json")
 
         # Plain text
         txt_path = out / "benchmark_summary.txt"
@@ -403,6 +408,7 @@ class BenchmarkSuite:
         wrapped in the framework abstraction.
         """
         import cv2
+        import torch
 
         result = VariantResult(
             variant=spec.name,
@@ -422,11 +428,30 @@ class BenchmarkSuite:
         postproc_samples:   list[float] = []
         overhead_samples:   list[float] = []
 
+        use_cuda_events = spec.backend == "cuda" and torch.cuda.is_available()
+
+        def _time_stage_start():
+            if use_cuda_events:
+                ev_s = torch.cuda.Event(enable_timing=True)
+                ev_e = torch.cuda.Event(enable_timing=True)
+                ev_s.record()
+                return (ev_s, ev_e)
+            return time.perf_counter()
+
+        def _time_stage_end(tok) -> float:
+            if use_cuda_events:
+                ev_s, ev_e = tok
+                ev_e.record()
+                torch.cuda.synchronize()
+                return float(ev_s.elapsed_time(ev_e))
+            return (time.perf_counter() - tok) * 1000.0
+
         total_frames = self._config.n_frames + self._config.warmup_frames
         frame_count  = 0
-        wall_start   = time.perf_counter()
+        wall_start   = None
 
         # Build model session once
+        device = "cpu"
         if spec.is_onnx:
             import onnxruntime as ort
             session = ort.InferenceSession(
@@ -437,9 +462,10 @@ class BenchmarkSuite:
                     else ["CPUExecutionProvider"]
                 ),
             )
+            print(f"[benchmark] ORT providers ({spec.name}): {session.get_providers()}")
+            model = None
         else:
             from ultralytics import YOLO
-            import torch
 
             device = (
                 "cuda" if spec.backend == "cuda" and torch.cuda.is_available()
@@ -462,45 +488,70 @@ class BenchmarkSuite:
                 if not ret:
                     break
 
+            is_warmup = frame_count < self._config.warmup_frames
+            if not is_warmup and wall_start is None:
+                wall_start = time.perf_counter()
+
             # Preprocess
-            t0 = time.perf_counter()
+            tok = _time_stage_start()
             resized  = cv2.resize(raw_frame, resolution)
             rgb      = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
             chw      = np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
             nchw     = np.expand_dims(chw, axis=0)
-            t1 = time.perf_counter()
+            if batch_size > 1:
+                nchw = np.repeat(nchw, batch_size, axis=0)
+            dt_pre = _time_stage_end(tok)
 
             # Inference
-            t2 = time.perf_counter()
+            tok = _time_stage_start()
             if spec.is_onnx:
                 input_name = session.get_inputs()[0].name
-                _ = session.run(None, {input_name: nchw})
+                raw_out = session.run(None, {input_name: nchw})[0]
             else:
-                _ = model(raw_frame, verbose=False)
-            t3 = time.perf_counter()
+                if spec.precision == "fp16" and device != "cpu":
+                    tensor = torch.from_numpy(nchw).to(device=device, dtype=torch.float16)
+                    if device == "cuda":
+                        with torch.autocast(device_type="cuda", dtype=torch.float16):
+                            raw_out = model(tensor, verbose=False)
+                    else:
+                        raw_out = model(tensor, verbose=False)
+                else:
+                    tensor = torch.from_numpy(nchw).to(device=device)
+                    raw_out = model(tensor, verbose=False)
+            dt_inf = _time_stage_end(tok)
 
-            # Post-process (minimal — just extract keypoints)
-            t4 = time.perf_counter()
+            # Post-process (extract keypoints)
+            tok = _time_stage_start()
+            if spec.is_onnx:
+                _ = raw_out[0].T if raw_out is not None and raw_out.size else None
+            else:
+                for r in raw_out:
+                    if r.keypoints is not None:
+                        _ = r.keypoints.data
+            dt_post = _time_stage_end(tok)
+
+            # Overhead
+            tok = _time_stage_start()
             _ = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2RGB)
-            t5 = time.perf_counter()
+            dt_ovh = _time_stage_end(tok)
 
             frame_count += 1
 
             # Skip warmup frames
-            if frame_count <= self._config.warmup_frames:
+            if is_warmup:
                 continue
 
-            preprocess_samples.append((t1 - t0) * 1000.0)
-            inference_samples.append((t3 - t2) * 1000.0)
-            postproc_samples.append((t4 - t3) * 1000.0)
-            overhead_samples.append((t5 - t4) * 1000.0)
+            preprocess_samples.append(dt_pre)
+            inference_samples.append(dt_inf)
+            postproc_samples.append(dt_post)
+            overhead_samples.append(dt_ovh)
 
         cap.release()
 
         if not inference_samples:
             return result
 
-        wall_elapsed = time.perf_counter() - wall_start
+        wall_elapsed = (time.perf_counter() - wall_start) if wall_start is not None else 0.0
         total_p95 = float(
             np.percentile(preprocess_samples, 95)
             + np.percentile(inference_samples, 95)
@@ -509,24 +560,24 @@ class BenchmarkSuite:
         )
 
         result.stages = [
-            StageStats("preprocess", p50=float(np.percentile(preprocess_samples, 50)),
-                       p95=float(np.percentile(preprocess_samples, 95)),
-                       p99=float(np.percentile(preprocess_samples, 99)),
-                       mean=float(np.mean(preprocess_samples)), n=len(preprocess_samples)),
-            StageStats("inference", p50=float(np.percentile(inference_samples, 50)),
-                       p95=float(np.percentile(inference_samples, 95)),
-                       p99=float(np.percentile(inference_samples, 99)),
-                       mean=float(np.mean(inference_samples)), n=len(inference_samples)),
-            StageStats("postprocess", p50=float(np.percentile(postproc_samples, 50)),
-                       p95=float(np.percentile(postproc_samples, 95)),
-                       p99=float(np.percentile(postproc_samples, 99)),
-                       mean=float(np.mean(postproc_samples)), n=len(postproc_samples)),
-            StageStats("overhead", p50=float(np.percentile(overhead_samples, 50)),
-                       p95=float(np.percentile(overhead_samples, 95)),
-                       p99=float(np.percentile(overhead_samples, 99)),
-                       mean=float(np.mean(overhead_samples)), n=len(overhead_samples)),
+            StageStats("preprocess", p50_ms=float(np.percentile(preprocess_samples, 50)),
+                       p95_ms=float(np.percentile(preprocess_samples, 95)),
+                       p99_ms=float(np.percentile(preprocess_samples, 99)),
+                       mean_ms=float(np.mean(preprocess_samples)), n=len(preprocess_samples)),
+            StageStats("inference", p50_ms=float(np.percentile(inference_samples, 50)),
+                       p95_ms=float(np.percentile(inference_samples, 95)),
+                       p99_ms=float(np.percentile(inference_samples, 99)),
+                       mean_ms=float(np.mean(inference_samples)), n=len(inference_samples)),
+            StageStats("postprocess", p50_ms=float(np.percentile(postproc_samples, 50)),
+                       p95_ms=float(np.percentile(postproc_samples, 95)),
+                       p99_ms=float(np.percentile(postproc_samples, 99)),
+                       mean_ms=float(np.mean(postproc_samples)), n=len(postproc_samples)),
+            StageStats("overhead", p50_ms=float(np.percentile(overhead_samples, 50)),
+                       p95_ms=float(np.percentile(overhead_samples, 95)),
+                       p99_ms=float(np.percentile(overhead_samples, 99)),
+                       mean_ms=float(np.mean(overhead_samples)), n=len(overhead_samples)),
         ]
-        result.fps = self._config.n_frames / max(wall_elapsed, 0.001)
+        result.fps = len(inference_samples) / max(wall_elapsed, 0.001)
         result.total_p95_ms = total_p95
         result.meets_target = total_p95 <= self._config.target_latency_ms
 
@@ -561,7 +612,7 @@ def main() -> None:
                         help="Comma-separated spec names (empty = all registered)")
     parser.add_argument("--frames", type=int, default=300,
                         help="Frames per benchmark")
-    parser.add_argument("--warmup", type=int, default=30,
+    parser.add_argument("--warmup", type=int, default=20,
                         help="Warmup frames to discard")
     parser.add_argument("--resolutions", default="640x480",
                         help="Comma-separated resolutions, e.g. '640x480,320x240'")

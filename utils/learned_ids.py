@@ -149,9 +149,9 @@ class LearnedIDSLayer:
             self._prev_centroids[tid] = (cx, cy)
 
             # ── Anomaly check ─────────────────────────────────────────
+            cooldowns = self._alert_cooldowns.setdefault(tid, {})
             score = self._scorer.score(feat)
             if self._scorer.is_anomalous(feat):
-                cooldowns = self._alert_cooldowns.setdefault(tid, {})
                 cd = cooldowns.get(ThreatType.LEARNED_ANOMALY, 0)
                 if cd == 0:
                     threats.append(ThreatEvent(
